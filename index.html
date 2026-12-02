@@ -205,6 +205,7 @@ footer{margin-top:32px;padding-top:20px;border-top:1px solid var(--line);display
 
 <div id="gate"><div>
   <h1 id="gate-t">…</h1><p id="gate-p"></p>
+  <button type="button" id="retry" style="display:none;margin-top:18px;padding:10px 18px;border-radius:8px;border:1px solid var(--line,#E2E8F0);background:transparent;color:inherit;font:inherit;cursor:pointer"></button>
   <form id="pwform" style="display:none;margin-top:18px">
     <input id="pw" type="password" autocomplete="current-password" placeholder="Senha"
       style="font:600 14px 'Satoshi',sans-serif;padding:10px 14px;border:1px solid var(--line);
@@ -365,7 +366,8 @@ const I18N = {
     loading:["Carregando…","Buscando os dados do seu relatório."],
     noToken:["Link incompleto","Este endereço está sem o código de acesso. Peça o link completo ao seu contato na PipeLabs."],
     dead:["Este link não está ativo","Fale com o seu ponto de contato na PipeLabs."],
-    offline:["Sem conexão","Não foi possível falar com o servidor. Tente novamente em instantes."] },
+    offline:["Sem conexão","Não foi possível falar com o servidor. Tente novamente em instantes."],
+    busy:["Não conseguimos carregar agora","O servidor demorou para responder. Tente de novo em instantes."], retry:"Tentar de novo" },
 
   en: { locale:"en-US", htmlLang:"en",
     title:n=>"Outreach for "+n, updated:"Updated", to:"to",
@@ -410,7 +412,8 @@ const I18N = {
     loading:["Loading…","Fetching your report."],
     noToken:["Incomplete link","This address is missing its access code. Ask your PipeLabs contact for the full link."],
     dead:["This link is not active","Talk to your point of contact at PipeLabs."],
-    offline:["No connection","Could not reach the server. Please try again shortly."] },
+    offline:["No connection","Could not reach the server. Please try again shortly."],
+    busy:["We could not load this right now","The server took too long to answer. Please try again in a moment."], retry:"Try again" },
 
   es: { locale:"es-419", htmlLang:"es",
     title:n=>"Prospección para "+n, updated:"Actualizado", to:"hasta",
@@ -455,7 +458,8 @@ const I18N = {
     loading:["Cargando…","Buscando los datos de su informe."],
     noToken:["Enlace incompleto","A esta dirección le falta el código de acceso. Pida el enlace completo a su contacto en PipeLabs."],
     dead:["Este enlace no está activo","Hable con su punto de contacto en PipeLabs."],
-    offline:["Sin conexión","No fue posible contactar al servidor. Intente de nuevo en unos instantes."] }
+    offline:["Sin conexión","No fue posible contactar al servidor. Intente de nuevo en unos instantes."],
+    busy:["No pudimos cargar ahora","El servidor tardó en responder. Intente de nuevo en unos instantes."], retry:"Intentar de nuevo" }
 };
 
 let D = null, L = I18N.pt;
@@ -894,7 +898,12 @@ function preset(p){
   $("ini").value = ymd(a); $("fim").value = ymd(end);
 }
 
-function gate(pair){ $("gate-t").textContent = pair[0]; $("gate-p").textContent = pair[1]; }
+function gate(pair, onRetry){
+  $("gate-t").textContent = pair[0]; $("gate-p").textContent = pair[1];
+  const b = $("retry");
+  b.style.display = onRetry ? "inline-block" : "none";
+  b.textContent = L.retry; b.onclick = onRetry || null;
+}
 
 /* ---------- agency view: separate token AND a password, because this one screen shows
       every client at once. The password travels in the POST body, never in the URL. ---------- */
@@ -1058,8 +1067,10 @@ async function bootAgency(){
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ agency_token: AT, password: pw })
       });
-      const j = await res.json();
-      if (!j.ok) throw new Error();
+      const j = await res.json().catch(() => ({}));
+      // Only the server saying "unauthorized" means the password is wrong. Anything else (a timeout,
+      // an outage) is ours: say so, and keep what was typed so the retry is one click.
+      if (!j.ok) throw new Error(res.status === 401 && j.error === "unauthorized" ? "unauthorized" : "server");
 
       // Kept in memory for the life of the tab so switching clients does not re-prompt. Never in
       // the URL, never in localStorage/sessionStorage: a reload asks again, which is the point.
@@ -1072,27 +1083,39 @@ async function bootAgency(){
       $("apick").onchange = () => openClient($("apick").value);
       $("abar").style.display = "block";
       renderAgency(j);
-    } catch {
-      $("pwerr").textContent = "Senha incorreta.";
-      $("pw").value = ""; $("pw").focus();
+    } catch (err) {
+      if (err.message === "unauthorized"){
+        $("pwerr").textContent = "Senha incorreta.";
+        $("pw").value = "";
+      } else {
+        $("pwerr").textContent = "O servidor demorou para responder. Clique em Entrar para tentar de novo.";
+      }
+      $("pw").focus();
     } finally { btn.disabled = false; }
   };
 }
 
-(async function boot(){
+// "missing" = the server said this link does not exist. "busy" = it failed to answer (timeout, outage).
+async function loadReport(){
+  let res;
+  try { res = await fetch(API + "?t=" + encodeURIComponent(T)); }
+  catch { return { why: "offline" }; }
+  const j = await res.json().catch(() => ({}));
+  if (res.ok && j.ok) return { data: j };
+  return { why: res.status === 404 && j.error === "invalid_token" ? "dead" : "busy" };
+}
+
+async function boot(){
   if (AT) return bootAgency();
   gate(L.loading);
   if (!T){ gate(L.noToken); return; }
 
-  let res;
-  try { res = await fetch(API + "?t=" + encodeURIComponent(T)); }
-  catch { gate(L.offline); return; }
-  if (!res.ok){ gate(L.dead); return; }
-  const payload = await res.json();
-  if (!payload || !payload.ok){ gate(L.dead); return; }
-
-  mountClient(payload);
-})();
+  let r = await loadReport();
+  if (r.why === "busy") r = await loadReport();          // one silent retry before telling anyone
+  if (r.data) return mountClient(r.data);
+  gate(L[r.why], r.why === "dead" ? null : boot);
+}
+boot();
 </script>
 </body>
 </html>
